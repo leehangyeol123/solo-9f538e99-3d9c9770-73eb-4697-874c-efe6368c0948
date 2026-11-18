@@ -48,13 +48,23 @@ CREATE TABLE IF NOT EXISTS notifications (
     next_retry_at   REAL NOT NULL DEFAULT 0,
     enqueued_at     REAL NOT NULL,
     delivered_at    REAL,
-    last_error      TEXT
+    last_error      TEXT,
+    -- Delivery lease. Exactly one worker may own an in-transit row. The
+    -- monotonically increasing lease_token fences late results from a worker
+    -- whose lease has expired and been reclaimed by somebody else.
+    lease_owner     TEXT,
+    lease_token     INTEGER NOT NULL DEFAULT 0,
+    lease_expires_at REAL,
+    in_transit_at   REAL
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS ux_notifications_fp_round_kind
     ON notifications(fingerprint, round, kind);
 CREATE INDEX IF NOT EXISTS ix_notifications_dispatch
     ON notifications(status, next_retry_at);
+-- Head-of-line checks scan earlier rows of the same fingerprint.
+CREATE INDEX IF NOT EXISTS ix_notifications_fp_id
+    ON notifications(fingerprint, id);
 
 CREATE TABLE IF NOT EXISTS silences (
     id         INTEGER PRIMARY KEY CHECK (id = 1),
@@ -89,9 +99,43 @@ def init_db(db_path: str) -> None:
     conn = connect(db_path)
     try:
         conn.executescript(SCHEMA)
+        _migrate(conn)
         conn.commit()
     finally:
         close(conn)
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Add lease columns to databases created by older releases.
+
+    Multiple alert instances may start at the same time against one file, so a
+    concurrent migration is tolerated: ALTER failures caused by the column
+    already existing are ignored, and the final UPDATE is idempotent.
+    """
+    existing = {
+        row["name"] for row in conn.execute("PRAGMA table_info(notifications)").fetchall()
+    }
+    for column, ddl in (
+        ("lease_owner", "TEXT"),
+        ("lease_token", "INTEGER NOT NULL DEFAULT 0"),
+        ("lease_expires_at", "REAL"),
+        ("in_transit_at", "REAL"),
+    ):
+        if column in existing:
+            continue
+        try:
+            conn.execute(f"ALTER TABLE notifications ADD COLUMN {column} {ddl}")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column" not in str(exc).lower():
+                raise
+    # Rows left in_transit by a previous process have no usable lease; make
+    # them immediately claimable again with their original notification_no.
+    # A row without an expiry could never be reclaimed, so treat it the same.
+    conn.execute(
+        "UPDATE notifications SET status='pending', lease_owner=NULL, "
+        "lease_expires_at=NULL, in_transit_at=NULL "
+        "WHERE status='in_transit' AND (lease_owner IS NULL OR lease_expires_at IS NULL)"
+    )
 
 
 @contextmanager
@@ -120,7 +164,7 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         try:
             yield conn
             conn.commit()
-        except Exception:
+        except BaseException:
             conn.rollback()
             raise
     finally:

@@ -301,83 +301,196 @@ def list_events(conn: sqlite3.Connection, fingerprint: str, limit: int = 100) ->
 # --------------------------------------------------------------------------- #
 SendFunc = Callable[[dict], tuple[bool, Optional[str]]]
 
+# Delivery-lease tuning. A worker owns a claimed row for at most this long; if
+# it dies or times out, another worker (or the same one after a restart) can
+# reclaim the row and retry with the *same* notification_no.
+DEFAULT_LEASE_SECONDS = 10.0
+
 
 def _backoff_seconds(attempts: int) -> float:
     return min(float(attempts), 30.0)
 
 
+def _notification_payload(row: sqlite3.Row) -> dict:
+    return {
+        "notification_no": row["notification_no"],
+        "fingerprint": row["fingerprint"],
+        "round": row["round"],
+        "kind": row["kind"],
+        "summary": row["summary"],
+    }
+
+
+def _reclaim_expired_leases(conn: sqlite3.Connection, now: float) -> int:
+    """Return rows whose lease expired to the retry queue.
+
+    The row keeps its notification_no and attempt counter, so the retry is the
+    same logical notification and the notifier's per-number dedup still
+    applies. If the previous owner's send is in fact still in flight, both
+    attempts may reach the notifier, which stores exactly one.
+    """
+    cur = conn.execute(
+        "UPDATE notifications SET status='pending', next_retry_at=?, "
+        "lease_owner=NULL, lease_expires_at=NULL, in_transit_at=NULL "
+        "WHERE status='in_transit' AND lease_expires_at IS NOT NULL "
+        "AND lease_expires_at<=?",
+        (now, now),
+    )
+    return cur.rowcount
+
+
+def release_leases(
+    conn: sqlite3.Connection, worker_id: str, now: Optional[float] = None
+) -> int:
+    """Hand a stopping worker's in-flight rows back for immediate retry.
+
+    The token is left untouched; clearing lease_owner is enough to fence any
+    late response from that worker (its fencing predicate requires both the
+    owner and the token to match).
+    """
+    now = time.time() if now is None else now
+    with transaction(conn):
+        cur = conn.execute(
+            "UPDATE notifications SET status='pending', next_retry_at=?, "
+            "lease_owner=NULL, lease_expires_at=NULL, in_transit_at=NULL "
+            "WHERE status='in_transit' AND lease_owner=?",
+            (now, worker_id),
+        )
+        return cur.rowcount
+
+
+def _claim_next(
+    conn: sqlite3.Connection, worker_id: str, now: float, lease_seconds: float
+) -> Optional[dict]:
+    """Atomically pick and lease the next deliverable row.
+
+    The candidate query returns only *head-of-line* rows: a row qualifies only
+    when no earlier notification of the same fingerprint is still undelivered.
+    A blocked head therefore hides its own fingerprint's later rows without
+    hiding other fingerprints — a stuck recovery of A cannot stall a due
+    notification of B.
+
+    Leasing is fenced: each claim increments lease_token. A result may only be
+    written back by the owner holding the current token and an unexpired lease.
+    """
+    candidates = conn.execute(
+        """
+        SELECT n.* FROM notifications n
+        WHERE n.status='pending' AND n.next_retry_at<=?
+          AND NOT EXISTS (
+              SELECT 1 FROM notifications p
+              WHERE p.fingerprint=n.fingerprint AND p.id<n.id
+                AND p.status!='delivered'
+          )
+        ORDER BY n.id
+        LIMIT 100
+        """,
+        (now,),
+    ).fetchall()
+    for row in candidates:
+        cur = conn.execute(
+            "UPDATE notifications SET status='in_transit', attempts=attempts+1, "
+            "lease_owner=?, lease_token=lease_token+1, lease_expires_at=?, "
+            "in_transit_at=?, last_error=NULL "
+            "WHERE id=? AND status='pending'",
+            (worker_id, now + lease_seconds, now, row["id"]),
+        )
+        if cur.rowcount != 1:
+            # Lost the race against another worker's claim; never send a row
+            # we do not own.
+            continue
+        claimed = conn.execute(
+            "SELECT * FROM notifications WHERE id=?", (row["id"],)
+        ).fetchone()
+        return dict(claimed)
+    return None
+
+
+def _finish(
+    conn: sqlite3.Connection,
+    claimed: dict,
+    worker_id: str,
+    ok: bool,
+    error: Optional[str],
+    now: float,
+) -> Optional[dict]:
+    """Record a delivery result, fenced against stale/expired ownership.
+
+    Returns None when this worker no longer owns the row (lease expired and was
+    reclaimed, or another worker bumped the token). The late result is then
+    discarded so it can never overwrite a newer outcome.
+    """
+    cur = conn.execute(
+        "UPDATE notifications SET status='delivered', delivered_at=?, last_error=NULL, "
+        "lease_owner=NULL, lease_expires_at=NULL, in_transit_at=NULL "
+        "WHERE id=? AND status='in_transit' AND lease_token=? AND lease_owner=?",
+        (now, claimed["id"], claimed["lease_token"], worker_id),
+    ) if ok else conn.execute(
+        "UPDATE notifications SET status='pending', next_retry_at=?, last_error=?, "
+        "lease_owner=NULL, lease_expires_at=NULL, in_transit_at=NULL "
+        "WHERE id=? AND status='in_transit' AND lease_token=? AND lease_owner=?",
+        (now + _backoff_seconds(claimed["attempts"]), error,
+         claimed["id"], claimed["lease_token"], worker_id),
+    )
+    if cur.rowcount == 0:
+        return {"notification_no": claimed["notification_no"], "stale_result": True}
+    if ok:
+        return {"notification_no": claimed["notification_no"], "delivered": True}
+    return {
+        "notification_no": claimed["notification_no"],
+        "delivered": False,
+        "error": error,
+    }
+
+
 def dispatch_pending(
-    conn: sqlite3.Connection, send: SendFunc, now: Optional[float] = None
+    conn: sqlite3.Connection,
+    send: SendFunc,
+    now: Optional[float] = None,
+    *,
+    worker_id: Optional[str] = None,
+    lease_seconds: float = DEFAULT_LEASE_SECONDS,
+    max_batch: int = 100,
 ) -> list[dict]:
     """Deliver due outbox rows, preserving per-fingerprint ordering.
 
-    A notification is only sent when every earlier notification of the same
-    fingerprint has already been delivered. Lost receipts keep the row in
-    'in_transit' and the same notification number is retried later. HTTP calls
-    happen *outside* write transactions so ingestion never blocks on the wire.
+    * Every pending fingerprint may make progress independently: a blocked
+      head-of-line row only parks its own fingerprint, never the whole queue.
+    * Within one fingerprint, a row is only sent when every earlier row has
+      been delivered. Unacknowledged predecessors can therefore never be
+      overtaken by later firings/recoveries.
+    * A row is leased to exactly one worker (lease_owner + lease_token). If the
+      send times out, the worker stops, or the process dies, the lease expires
+      and any worker can retry the same notification_no. Lost receipts remain
+      deduplicated by notification_no on the notifier side.
+    * Results are written with a fencing predicate, so a late response from an
+      expired lease is discarded instead of overwriting a newer result.
+
+    Network I/O happens outside write transactions so ingestion never blocks on
+    the wire.
     """
+    explicit_now = now is not None
     now = time.time() if now is None else now
+    worker_id = worker_id or f"worker-{time.monotonic_ns():x}"
     results: list[dict] = []
 
-    while True:
+    for _ in range(max_batch):
+        # Re-read the clock each iteration: a batch may include slow sends and
+        # a stale timestamp would mint already-expired leases. When the caller
+        # supplies `now` (deterministic tests), keep it fixed.
+        tick = now if explicit_now else time.time()
         with transaction(conn):
-            row = conn.execute(
-                "SELECT * FROM notifications WHERE status IN ('pending','in_transit') "
-                "AND next_retry_at<=? ORDER BY id",
-                (now,),
-            ).fetchone()
-            if row is None:
-                break
-            blocker = conn.execute(
-                "SELECT 1 FROM notifications WHERE fingerprint=? AND id<? AND "
-                "status!='delivered' LIMIT 1",
-                (row["fingerprint"], row["id"]),
-            ).fetchone()
-            if blocker is not None:
-                # Head-of-line for this fingerprint: park it briefly; rows of
-                # other fingerprints are picked up on the next worker tick.
-                conn.execute(
-                    "UPDATE notifications SET next_retry_at=? WHERE id=?",
-                    (now + 0.2, row["id"]),
-                )
-                break
-            conn.execute(
-                "UPDATE notifications SET status='in_transit', attempts=attempts+1, "
-                "last_error=NULL WHERE id=?",
-                (row["id"],),
-            )
-            payload = {
-                "notification_no": row["notification_no"],
-                "fingerprint": row["fingerprint"],
-                "round": row["round"],
-                "kind": row["kind"],
-                "summary": row["summary"],
-            }
+            _reclaim_expired_leases(conn, tick)
+            claimed = _claim_next(conn, worker_id, tick, lease_seconds)
+        if claimed is None:
+            break
 
-        # Network I/O happens outside any write transaction so event ingestion
-        # never blocks waiting on the notification endpoint.
+        payload = _notification_payload(claimed)
+        # Outside the transaction: a slow notifier can not block ingestion.
         ok, error = send(payload)
 
         with transaction(conn):
-            if ok:
-                conn.execute(
-                    "UPDATE notifications SET status='delivered', delivered_at=?, "
-                    "last_error=NULL WHERE id=?",
-                    (now, row["id"]),
-                )
-                results.append({"notification_no": row["notification_no"], "delivered": True})
-            else:
-                retry_at = now + _backoff_seconds(row["attempts"] + 1)
-                conn.execute(
-                    "UPDATE notifications SET next_retry_at=?, last_error=? WHERE id=?",
-                    (retry_at, error, row["id"]),
-                )
-                results.append(
-                    {
-                        "notification_no": row["notification_no"],
-                        "delivered": False,
-                        "error": error,
-                        "next_retry_at": retry_at,
-                    }
-                )
+            outcome = _finish(conn, claimed, worker_id, ok, error, time.time())
+        if outcome is not None:
+            results.append(outcome)
     return results

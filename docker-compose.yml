@@ -7,6 +7,10 @@ services:
       ALERT_DB_PATH: /data/alerts.db
       NOTIFIER_URL: http://notifier:8001
       WORKER_INTERVAL_SECONDS: "0.5"
+      # Outlives NOTIFY_TIMEOUT_SECONDS; also the window before an abandoned
+      # in-transit row (crash) is retried by another worker.
+      DELIVERY_LEASE_SECONDS: "10"
+      NOTIFY_TIMEOUT_SECONDS: "3"
       LOSE_FIRST_N: "1"
     ports:
       - "8000:8000"

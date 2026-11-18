@@ -18,6 +18,7 @@ class AppConfig:
     notifier_url: str = ""
     worker_interval_seconds: float = 0.0
     notify_timeout_seconds: float = 0.0
+    delivery_lease_seconds: float = 0.0
 
     def __post_init__(self) -> None:
         self.db_path = self.db_path or _env("ALERT_DB_PATH", "/data/alerts.db")
@@ -31,6 +32,14 @@ class AppConfig:
         )
         self.notify_timeout_seconds = self.notify_timeout_seconds or float(
             _env("NOTIFY_TIMEOUT_SECONDS", "3")
+        )
+        # A delivery lease must outlive the HTTP timeout: otherwise a worker
+        # whose send is still in progress could have its row reclaimed and
+        # delivered by somebody else. The floor of 10s also gives process
+        # restarts a safe window before abandoned rows are retried.
+        self.delivery_lease_seconds = self.delivery_lease_seconds or max(
+            10.0, 2.0 * self.notify_timeout_seconds,
+            float(_env("DELIVERY_LEASE_SECONDS", "0")),
         )
 
 

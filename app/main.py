@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+import uuid
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -29,6 +30,9 @@ class Worker(threading.Thread):
         super().__init__(daemon=True, name="outbox-worker")
         self._stop = threading.Event()
         self._client = httpx.Client(timeout=config.notify_timeout_seconds)
+        # Unique per process/instance: two containers both have pid 1, and
+        # lease fencing relies on the owner id being distinguishable.
+        self.worker_id = f"alert-app-{os.getpid()}-{uuid.uuid4().hex[:12]}"
 
     def stop(self) -> None:
         self._stop.set()
@@ -43,14 +47,27 @@ class Worker(threading.Thread):
             return False, f"{type(exc).__name__}: {exc}"
 
     def run(self) -> None:
-        while not self._stop.is_set():
+        try:
+            while not self._stop.is_set():
+                try:
+                    service.dispatch_pending(
+                        _conn,
+                        self._send,
+                        worker_id=self.worker_id,
+                        lease_seconds=config.delivery_lease_seconds,
+                    )
+                    service.sweep_silences(_conn)
+                except Exception as exc:  # worker must never die
+                    print(f"[worker] tick failed: {exc!r}", flush=True)
+                self._stop.wait(config.worker_interval_seconds)
+        finally:
+            # Graceful stop: hand in-flight rows back immediately instead of
+            # making the next worker wait for the lease to expire.
             try:
-                service.dispatch_pending(_conn, self._send)
-                service.sweep_silences(_conn)
-            except Exception as exc:  # worker must never die
-                print(f"[worker] tick failed: {exc!r}", flush=True)
-            self._stop.wait(config.worker_interval_seconds)
-        self._client.close()
+                service.release_leases(_conn, self.worker_id)
+            except Exception as exc:  # pragma: no cover - best effort
+                print(f"[worker] lease release failed: {exc!r}", flush=True)
+            self._client.close()
 
 
 _worker: Optional[Worker] = None

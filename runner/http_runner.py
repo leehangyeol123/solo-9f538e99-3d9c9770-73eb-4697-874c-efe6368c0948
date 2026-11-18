@@ -165,14 +165,26 @@ def run_alert_service(host: str, port: int) -> ThreadingHTTPServer:
             return True, None
         return False, f"HTTP {status}"
 
+    worker_id = f"runner-{os.getpid()}-{port}"
+
     def worker_loop() -> None:
-        while not stop.is_set():
+        try:
+            while not stop.is_set():
+                try:
+                    service.dispatch_pending(
+                        conn, send,
+                        worker_id=worker_id,
+                        lease_seconds=cfg.delivery_lease_seconds,
+                    )
+                    service.sweep_silences(conn)
+                except Exception as exc:  # pragma: no cover - resilience
+                    print(f"[worker] tick failed: {exc!r}", flush=True)
+                stop.wait(cfg.worker_interval_seconds)
+        finally:
             try:
-                service.dispatch_pending(conn, send)
-                service.sweep_silences(conn)
-            except Exception as exc:  # pragma: no cover - resilience
-                print(f"[worker] tick failed: {exc!r}", flush=True)
-            stop.wait(cfg.worker_interval_seconds)
+                service.release_leases(conn, worker_id)
+            except Exception as exc:  # pragma: no cover - best effort
+                print(f"[worker] lease release failed: {exc!r}", flush=True)
 
     threading.Thread(target=worker_loop, daemon=True, name="outbox-worker").start()
 
@@ -210,7 +222,6 @@ def run_alert_service(host: str, port: int) -> ThreadingHTTPServer:
         result["released"] = service.sweep_silences(conn)
         return result
 
-    import os
     web_root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web")
     web_index = os.path.join(web_root, "index.html")
 
@@ -239,7 +250,6 @@ def run_alert_service(host: str, port: int) -> ThreadingHTTPServer:
 # --------------------------------------------------------------------------- #
 def run_notifier_service(host: str, port: int) -> ThreadingHTTPServer:
     cfg = NotifierConfig()
-    init_db(cfg.db_path)
     conn = connect(cfg.db_path)
     notifier_core.init_notifier_db(conn)
 
@@ -252,7 +262,6 @@ def run_notifier_service(host: str, port: int) -> ThreadingHTTPServer:
     def h_list(_: Any) -> dict:
         return {"notifications": notifier_core.list_received(conn)}
 
-    import os
     web_root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web")
     web_index = os.path.join(web_root, "notifier.html")
 

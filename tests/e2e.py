@@ -1,6 +1,6 @@
 """End-to-end key-path tests using the stdlib runner (no third-party deps).
 
-Run:  python3 -m tests.e2e
+Run:  python3 -I tests/e2e.py
 Both services are started in-process on real HTTP ports with isolated SQLite
 databases; assertions cover every rule from the requirements.
 """
@@ -349,6 +349,110 @@ class E2ETestCase(unittest.TestCase):
              {"fingerprint": fp, "seq": 2, "kind": "firing", "summary": "late again"},
              expect=409)
         self.assertEqual(alert_status(fp)["status"], "recovered")
+
+
+    def test_09_two_alert_workers_share_one_outbox(self):
+        """Concurrent workers on one DB: one delivery per number, order kept.
+
+        Two alert-service instances (separate processes/connections) run their
+        outbox workers against the same SQLite file and the same notifier with
+        lost receipts enabled. A fingerprint's firing must be seen by the
+        notifier before its recovery, and no notification number may be
+        delivered by both workers.
+        """
+        import subprocess
+
+        workdir = tempfile.mkdtemp(prefix="alert-multi-")
+        env = dict(os.environ)
+        env["ROLE"] = "alert"
+        env["ALERT_DB_PATH"] = os.path.join(workdir, "alerts.db")
+        env["NOTIFIER_URL"] = NOTIFIER
+        env["WORKER_INTERVAL_SECONDS"] = "0.05"
+        env["DELIVERY_LEASE_SECONDS"] = "10"
+        env["NOTIFY_TIMEOUT_SECONDS"] = "3"
+        ports = [18091, 18092]
+        procs = []
+        logs = []
+        try:
+            for port in ports:
+                e = dict(env)
+                e["ALERT_PORT"] = str(port)
+                log = open(os.path.join(workdir, f"alert-{port}.log"), "w+")
+                logs.append(log)
+                procs.append(subprocess.Popen(
+                    [sys.executable, "-I", str(ROOT / "runner" / "__main__.py")],
+                    env=e, stdout=log, stderr=subprocess.STDOUT,
+                ))
+            bases = [f"http://127.0.0.1:{p}" for p in ports]
+
+            def healthy():
+                if any(p.poll() is not None for p in procs):
+                    return None
+                try:
+                    return all(http("GET", f"{b}/health")[0] == 200 for b in bases)
+                except OSError:
+                    return None
+
+            try:
+                wait_until("both alert workers healthy", healthy, timeout=15)
+            except AssertionError:
+                for log in logs:
+                    log.seek(0)
+                    print(log.read(), flush=True)
+                raise
+
+            fps = [f"svc/multi{i}" for i in range(4)]
+            for fp in fps:
+                for seq, kind, text in [
+                    (1, "firing", "multi fire"),
+                    (2, "recovery", "multi rec"),
+                ]:
+                    # spread events across both instances
+                    base = bases[(seq + fps.index(fp)) % 2]
+                    http("POST", f"{base}/api/events",
+                         {"fingerprint": fp, "seq": seq, "kind": kind, "summary": text},
+                         expect=200)
+
+            def all_delivered():
+                for fp in fps:
+                    status, data = http("GET", f"{bases[0]}/api/notifications")
+                    rows = sorted((n for n in data["notifications"]
+                                   if n["fingerprint"] == fp), key=lambda r: r["id"])
+                    if len(rows) != 2 or any(r["status"] != "delivered" for r in rows):
+                        return None
+                return True
+
+            wait_until("all fingerprints delivered", all_delivered, timeout=25)
+
+            # outbox attempts: every number delivered exactly once, no
+            # duplicate in_transit rows left behind.
+            _, data = http("GET", f"{bases[0]}/api/notifications")
+            rows = [n for n in data["notifications"] if n["fingerprint"] in fps]
+            self.assertEqual(len(rows), 8)
+            self.assertEqual(len({r["notification_no"] for r in rows}), 8)
+
+            # notifier ordering: firing first-seen before recovery, per fp
+            recv = received_nos()
+            for fp in fps:
+                fr = recv[f"{fp}#r1:firing"]
+                rr = recv[f"{fp}#r1:recovery"]
+                self.assertLessEqual(fr["first_seen_at"], rr["first_seen_at"])
+            # Exactly two notifier attempts per number: one lost receipt plus
+            # one deduplicated success. A third would mean two workers both
+            # sent the same leased row.
+            for no in (r["notification_no"] for r in rows):
+                self.assertEqual(recv[no]["attempts_seen"], 2, no)
+        finally:
+            for proc in procs:
+                proc.terminate()
+            for proc in procs:
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            for log in logs:
+                log.close()
+            shutil.rmtree(workdir, ignore_errors=True)
 
 
 if __name__ == "__main__":
